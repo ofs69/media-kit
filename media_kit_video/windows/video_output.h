@@ -10,6 +10,7 @@
 #define VIDEO_OUTPUT_H_
 
 #include <atomic>
+#include <condition_variable>
 #include <optional>
 
 #include <client.h>
@@ -49,7 +50,7 @@ class VideoOutput {
     }
     // S/W
     if (pixel_buffer_ != nullptr && texture_id_) {
-      return pixel_buffer_textures_.at(texture_id_)->width;
+      return software_width_;
     }
     return width_.value_or(1);
   }
@@ -60,7 +61,7 @@ class VideoOutput {
     }
     // S/W
     if (pixel_buffer_ != nullptr && texture_id_) {
-      return pixel_buffer_textures_.at(texture_id_)->height;
+      return software_height_;
     }
     return height_.value_or(1);
   }
@@ -84,11 +85,7 @@ class VideoOutput {
 
   bool CheckAndResize();
 
-  void Resize(int64_t required_width, int64_t required_height);
-
-  int64_t GetVideoWidth();
-
-  int64_t GetVideoHeight();
+  bool Resize(int64_t required_width, int64_t required_height);
 
   std::optional<int64_t> height_ = std::nullopt;
   std::optional<int64_t> width_ = std::nullopt;
@@ -99,19 +96,16 @@ class VideoOutput {
   int64_t texture_id_ = 0;
   flutter::PluginRegistrarWindows* registrar_ = nullptr;
   ThreadPool* thread_pool_ref_ = nullptr;
-  // For preventing any asynchronous operations (primarily texture objects
-  // deletion after unregister in |Resize|) access this object after
-  // destruction.
   std::atomic<bool> destroyed_{false};
 
-  std::mutex textures_mutex_ = std::mutex();
-
-  std::unordered_map<int64_t, std::unique_ptr<flutter::TextureVariant>>
-      texture_variants_ = {};
+  std::mutex textures_mutex_;
+  std::unique_ptr<flutter::TextureVariant> texture_variant_;
 
   // H/W rendering.
 
   std::unique_ptr<ANGLESurfaceManager> surface_manager_ = nullptr;
+  FlutterDesktopGpuSurfaceDescriptor published_surface_{};
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> published_texture_;
   // Flutter's raster thread can still be importing the last shared handle
   // when the render worker replaces the backing textures during a resize.
   FlutterDesktopGpuSurfaceDescriptor acquired_surface_{};
@@ -120,11 +114,16 @@ class VideoOutput {
   // S/W rendering.
 
   std::unique_ptr<uint8_t[]> pixel_buffer_ = nullptr;
-  std::unordered_map<int64_t, std::unique_ptr<FlutterDesktopPixelBuffer>>
-      pixel_buffer_textures_ = {};
+  int32_t software_width_ = 1;
+  int32_t software_height_ = 1;
+  std::unique_ptr<uint8_t[]> display_pixels_;
+  FlutterDesktopPixelBuffer display_buffer_{};
+  // Keep the published bytes and dimensions together until Flutter releases
+  // the upload. mpv can render into the other buffer in the meantime.
+  size_t pixel_readers_ = 0;
+  std::condition_variable pixels_released_;
 
-  // Public notifier. This is called when a new texture is registered & texture
-  // ID is changed. Only happens when video output resolution changes.
+  // Notify Dart of the registered texture and subsequent size changes.
   std::function<void(int64_t, int64_t, int64_t)> texture_update_callback_ =
       [](int64_t, int64_t, int64_t) {};
 };

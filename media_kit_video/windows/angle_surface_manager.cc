@@ -7,7 +7,9 @@
 // LICENSE file.
 #include "angle_surface_manager.h"
 
+#include <algorithm>
 #include <iostream>
+#include <iterator>
 
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3d11.lib")
@@ -24,17 +26,19 @@
 
 int ANGLESurfaceManager::instance_count_ = 0;
 
+namespace {
+// A copy that takes this long means the device is hung or removed.
+constexpr DWORD kCopyTimeoutMs = 2000;
+}  // namespace
+
 ANGLESurfaceManager::ANGLESurfaceManager(int32_t width, int32_t height)
     : width_(width), height_(height) {
-  mutex_ = ::CreateMutex(NULL, FALSE, NULL);
   Create();
   instance_count_++;
 }
 
 ANGLESurfaceManager::~ANGLESurfaceManager() {
   CleanUp(true);
-  ::ReleaseMutex(mutex_);
-  ::CloseHandle(mutex_);
   instance_count_--;
 }
 
@@ -48,22 +52,44 @@ void ANGLESurfaceManager::SetSize(int32_t width, int32_t height) {
 }
 
 void ANGLESurfaceManager::Draw(std::function<void()> callback) {
-  ::WaitForSingleObject(mutex_, INFINITE);
   MakeCurrent(true);
   callback();
   SwapBuffers();
   MakeCurrent(false);
-  ::ReleaseMutex(mutex_);
 }
 
-void ANGLESurfaceManager::Read() {
-  ::WaitForSingleObject(mutex_, INFINITE);
-  if (d3d_11_device_context_ != nullptr) {
-    d3d_11_device_context_->CopyResource(d3d_11_texture_2D_.Get(),
-                                         internal_d3d_11_texture_2D_.Get());
-    d3d_11_device_context_->Flush();
+bool ANGLESurfaceManager::CopyFrame(int frame) {
+  d3d_11_device_context_->CopyResource(frames_[frame].Get(),
+                                       internal_d3d_11_texture_2D_.Get());
+  // The producer and Flutter use different D3D devices. Flush submits the
+  // copy, but only a completed copy is safe to publish to the raster thread.
+  // Every video output shares one render worker, so a hung or removed device
+  // must not block it: give up on the frame after |kCopyTimeoutMs|.
+  if (copy_device_) {
+    if (SUCCEEDED(copy_device_->EnqueueSetEvent(copy_event_.Get()))) {
+      if (::WaitForSingleObject(copy_event_.Get(), kCopyTimeoutMs) ==
+          WAIT_OBJECT_0) {
+        return SUCCEEDED(d3d_11_device_->GetDeviceRemovedReason());
+      }
+      // A late signal would release the next frame's wait before its copy
+      // completes, so stop using the event.
+      copy_device_.Reset();
+      return false;
+    }
+    // The Windows 7 platform update exposes IDXGIDevice2 but returns E_NOTIMPL.
+    copy_device_.Reset();
   }
-  ::ReleaseMutex(mutex_);
+  d3d_11_device_context_->End(copy_complete_.Get());
+  d3d_11_device_context_->Flush();
+  const ULONGLONG deadline = ::GetTickCount64() + kCopyTimeoutMs;
+  HRESULT result;
+  while ((result = d3d_11_device_context_->GetData(
+              copy_complete_.Get(), nullptr, 0,
+              D3D11_ASYNC_GETDATA_DONOTFLUSH)) == S_FALSE) {
+    if (::GetTickCount64() >= deadline) return false;
+    ::Sleep(1);
+  }
+  return result == S_OK;
 }
 
 void ANGLESurfaceManager::MakeCurrent(bool value) {
@@ -92,7 +118,9 @@ void ANGLESurfaceManager::Create() {
     throw std::runtime_error("Unable to create ANGLE EGL surface.");
     return;
   }
-  if (internal_handle_ == nullptr || handle_ == nullptr) {
+  if (internal_handle_ == nullptr ||
+      std::find(std::begin(frame_handles_), std::end(frame_handles_),
+                nullptr) != std::end(frame_handles_)) {
     throw std::runtime_error("Unable to retrieve Direct3D shared HANDLE.");
     return;
   }
@@ -134,9 +162,10 @@ void ANGLESurfaceManager::CleanUp(bool release_context) {
     internal_d3d_11_texture_2D_->Release();
     internal_d3d_11_texture_2D_ = nullptr;
   }
-  if (d3d_11_texture_2D_) {
-    d3d_11_texture_2D_->Release();
-    d3d_11_texture_2D_ = nullptr;
+  // A frame Flutter still holds stays alive through VideoOutput's references.
+  for (int i = 0; i < kFrameCount; ++i) {
+    frames_[i].Reset();
+    frame_handles_[i] = nullptr;
   }
 }
 
@@ -173,6 +202,13 @@ bool ANGLESurfaceManager::CreateD3DTexture() {
         static_cast<UINT>(feature_levels.size()), D3D11_SDK_VERSION,
         &d3d_11_device_, 0, &d3d_11_device_context_);
     CHECK_HRESULT("D3D11CreateDevice");
+    const D3D11_QUERY_DESC query_desc{D3D11_QUERY_EVENT, 0};
+    hr = d3d_11_device_->CreateQuery(&query_desc, &copy_complete_);
+    CHECK_HRESULT("CreateQuery");
+    copy_event_.Attach(::CreateEvent(nullptr, FALSE, FALSE, nullptr));
+    if (copy_event_.IsValid()) {
+      d3d_11_device_->QueryInterface(IID_PPV_ARGS(&copy_device_));
+    }
   }
 
   Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_device = nullptr;
@@ -200,13 +236,8 @@ bool ANGLESurfaceManager::CreateD3DTexture() {
   d3d11_texture2D_desc.CPUAccessFlags = 0;
   d3d11_texture2D_desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
 
-  // The general idea is to create two textures, one that is used to |Draw|
-  // using ANGLE & another one that is used for |Read| the rendered content
-  // using |handle|.
-  // The internal texture is copied to the public texture once a frame is
-  // requested using |ID3D11DeviceContext::CopyResource|. This prevents any kind
-  // of synchronization issues.
-
+  // mpv draws into the internal target. Each finished frame is copied into a
+  // shared frame Flutter is not using, so it can keep showing the last one.
   // Internal.
   auto hr = d3d_11_device_->CreateTexture2D(&d3d11_texture2D_desc, nullptr,
                                             &internal_d3d_11_texture_2D_);
@@ -219,16 +250,17 @@ bool ANGLESurfaceManager::CreateD3DTexture() {
   CHECK_HRESULT("IDXGIResource::GetSharedHandle");
   internal_d3d_11_texture_2D_->AddRef();
 
-  // External.
-  hr = d3d_11_device_->CreateTexture2D(&d3d11_texture2D_desc, nullptr,
-                                       &d3d_11_texture_2D_);
-  CHECK_HRESULT("ID3D11Device::CreateTexture2D");
-  hr = d3d_11_texture_2D_.As(&resource);
-  CHECK_HRESULT("ID3D11Texture2D::As");
-  // Retrieve the shared |HANDLE| for interop.
-  hr = resource->GetSharedHandle(&handle_);
-  CHECK_HRESULT("IDXGIResource::GetSharedHandle");
-  d3d_11_texture_2D_->AddRef();
+  // Shared with Flutter.
+  for (int i = 0; i < kFrameCount; ++i) {
+    hr = d3d_11_device_->CreateTexture2D(&d3d11_texture2D_desc, nullptr,
+                                         &frames_[i]);
+    CHECK_HRESULT("ID3D11Device::CreateTexture2D");
+    hr = frames_[i].As(&resource);
+    CHECK_HRESULT("ID3D11Texture2D::As");
+    // Retrieve the shared |HANDLE| for interop.
+    hr = resource->GetSharedHandle(&frame_handles_[i]);
+    CHECK_HRESULT("IDXGIResource::GetSharedHandle");
+  }
 
   return true;
 }

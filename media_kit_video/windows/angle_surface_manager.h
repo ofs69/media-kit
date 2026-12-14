@@ -19,7 +19,9 @@
 
 #include <d3d.h>
 #include <d3d11.h>
+#include <dxgi1_2.h>
 #include <wrl.h>
+#include <wrl/wrappers/corewrappers.h>
 
 #include "utils.h"
 
@@ -28,9 +30,9 @@
 
 // |ANGLESurfaceManager| provides an abstraction around ANGLE to easily draw
 // OpenGL ES 2.0 content & read as D3D 11 texture using shared |HANDLE|.
-// * |Draw|: Takes callback where OpenGL ES 2.0 calls can be made for rendering.
-// * |Read|: Copies the drawn content to D3D 11 texture & makes it available to
-//           the shared |handle| for access.
+// The video render worker owns the EGL and D3D contexts. Draw renders with
+// ANGLE; CopyFrame completes the transfer to one of the frames shared with
+// Flutter.
 
 // A large part of implementation is inspired from Flutter.
 // https://github.com/flutter/engine/blob/master/shell/platform/windows/angle_surface_manager.h
@@ -39,8 +41,12 @@ class ANGLESurfaceManager {
  public:
   const int32_t width() const { return width_; }
   const int32_t height() const { return height_; }
-  const HANDLE handle() const { return handle_; }
-  ID3D11Texture2D* texture() const { return d3d_11_texture_2D_.Get(); }
+  // Flutter can hold the published frame and the frame it last acquired, so
+  // a third one is always free for the next copy.
+  static constexpr int kFrameCount = 3;
+
+  const HANDLE handle(int frame) const { return frame_handles_[frame]; }
+  ID3D11Texture2D* texture(int frame) const { return frames_[frame].Get(); }
 
   ANGLESurfaceManager(int32_t width, int32_t height);
 
@@ -50,7 +56,9 @@ class ANGLESurfaceManager {
 
   void Draw(std::function<void()> callback);
 
-  void Read();
+  // Copies the drawn content into |frame| and waits until the copy is
+  // complete. Returns false if the copy failed or did not finish in time.
+  bool CopyFrame(int frame);
 
   void MakeCurrent(bool value);
 
@@ -70,15 +78,16 @@ class ANGLESurfaceManager {
   int32_t width_ = 1;
   int32_t height_ = 1;
   HANDLE internal_handle_ = nullptr;
-  HANDLE handle_ = nullptr;
+  HANDLE frame_handles_[kFrameCount] = {};
 
-  // Sync |Draw| & |Read| calls.
-  HANDLE mutex_ = nullptr;
   // D3D 11
   ID3D11Device* d3d_11_device_ = nullptr;
   ID3D11DeviceContext* d3d_11_device_context_ = nullptr;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> internal_d3d_11_texture_2D_;
-  Microsoft::WRL::ComPtr<ID3D11Texture2D> d3d_11_texture_2D_;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> frames_[kFrameCount];
+  Microsoft::WRL::ComPtr<IDXGIDevice2> copy_device_;
+  Microsoft::WRL::Wrappers::Event copy_event_;
+  Microsoft::WRL::ComPtr<ID3D11Query> copy_complete_;
   // ANGLE
   EGLSurface surface_ = EGL_NO_SURFACE;
   EGLDisplay display_ = EGL_NO_DISPLAY;
