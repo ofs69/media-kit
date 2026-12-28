@@ -35,6 +35,11 @@ class NativeVideoController extends PlatformVideoController {
       Platform.isMacOS ||
       Platform.isIOS;
 
+  VideoRendererInfo? _rendererInfo;
+
+  @override
+  VideoRendererInfo? get rendererInfo => _rendererInfo;
+
   /// Fixed width of the video output.
   int? width;
 
@@ -177,7 +182,7 @@ class NativeVideoController extends PlatformVideoController {
 
     controller.id.addListener(listener);
 
-    await _channel.invokeMethod(
+    final result = await _channel.invokeMethod(
       'VideoOutputManager.Create',
       {
         'handle': handle.toString(),
@@ -189,6 +194,14 @@ class NativeVideoController extends PlatformVideoController {
         },
       },
     );
+
+    if (result case {'renderer': final String renderer}) {
+      controller._rendererInfo = (
+        renderer: renderer,
+        driver: result['driver'] as String?,
+        fallbackReason: result['fallbackReason'] as String?,
+      );
+    }
 
     await completer.future;
     controller.id.removeListener(listener);

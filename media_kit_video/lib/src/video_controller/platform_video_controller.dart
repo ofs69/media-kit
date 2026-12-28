@@ -10,6 +10,13 @@ import 'package:media_kit/media_kit.dart';
 
 import 'package:media_kit_video/src/video_controller/video_controller.dart';
 
+/// The selected output backend, independent of the video decoder.
+typedef VideoRendererInfo = ({
+  String renderer,
+  String? driver,
+  String? fallbackReason,
+});
+
 /// {@template platform_video_controller}
 ///
 /// PlatformVideoController
@@ -27,6 +34,9 @@ abstract class PlatformVideoController {
 
   /// User defined configuration for [VideoController].
   final VideoControllerConfiguration configuration;
+
+  /// Renderer selected during initialization, currently reported on Linux.
+  VideoRendererInfo? get rendererInfo => null;
 
   /// Texture ID of the video output, registered with Flutter engine by the native implementation.
   final ValueNotifier<int?> id = ValueNotifier<int?>(null);

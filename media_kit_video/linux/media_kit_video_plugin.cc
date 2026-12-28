@@ -69,6 +69,7 @@ static void media_kit_video_plugin_handle_method_call(
         g_new0(VideoOutputTextureUpdateCallbackData, 1);
     data->channel = self->channel;
     data->handle = handle_value;
+    g_autoptr(FlValue) result = fl_value_new_map();
     video_output_manager_create(
         self->video_output_manager, handle_value, configuration_value,
         [](gint64 id, gint64 width, gint64 height, gpointer context) {
@@ -103,8 +104,7 @@ static void media_kit_video_plugin_handle_method_call(
             return G_SOURCE_REMOVE;
           }, idle_data);
         },
-        data);
-    FlValue* result = fl_value_new_null();
+        data, result);
     response = FL_METHOD_RESPONSE(fl_method_success_response_new(result));
   } else if (g_strcmp0(method, "VideoOutputManager.SetSize") == 0) {
     FlValue* arguments = fl_method_call_get_args(method_call);

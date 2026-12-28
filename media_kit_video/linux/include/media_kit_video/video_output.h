@@ -56,12 +56,14 @@ G_DECLARE_FINAL_TYPE(VideoOutput,
  * @param height Preferred height of the video. Pass `NULL` for using texture
  * dimensions based on video's resolution.
  * @param enable_hardware_acceleration Whether to enable hardware acceleration.
+ * @param renderer_info Map populated with the selected renderer and any GL error.
  * @return VideoOutput*
  */
 VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
                               FlView* view,
                               gint64 handle,
-                              VideoOutputConfiguration configuration);
+                              VideoOutputConfiguration configuration,
+                              FlValue* renderer_info);
 
 /**
  * @brief Sets the callback invoked when the texture ID updates i.e. video

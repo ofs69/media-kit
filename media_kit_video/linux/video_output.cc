@@ -10,6 +10,7 @@
 #include "include/media_kit_video/texture_gl.h"
 #include "include/media_kit_video/texture_sw.h"
 
+#include <stdarg.h>
 #include <epoxy/egl.h>
 #include <epoxy/gl.h>
 #include <gdk/gdkwayland.h>
@@ -153,19 +154,35 @@ static void video_output_init(VideoOutput* self) {
   self->destroyed = FALSE;
 }
 
-static gboolean init_gl(VideoOutput* self) {
+static gboolean gl_failure(FlValue* info, const gchar* format, ...)
+    G_GNUC_PRINTF(2, 3);
+
+static gboolean gl_failure(FlValue* info, const gchar* format, ...) {
+  va_list args;
+  va_start(args, format);
+  g_autofree gchar* reason = g_strdup_vprintf(format, args);
+  va_end(args);
+  g_printerr("media_kit: VideoOutput: %s\n", reason);
+  fl_value_set_string_take(info, "fallbackReason", fl_value_new_string(reason));
+  return FALSE;
+}
+
+static gboolean init_gl(VideoOutput* self, FlValue* info) {
   GdkDisplay* display = gdk_display_get_default();
   EGLDisplay egl_display = get_egl_display(display);
-  if (egl_display == EGL_NO_DISPLAY ||
-      !eglQueryString(egl_display, EGL_VERSION) ||
-      !epoxy_has_egl_extension(egl_display, "EGL_KHR_gl_texture_2D_image")) {
-    g_printerr("media_kit: VideoOutput: EGL texture sharing unavailable.\n");
-    return FALSE;
+  if (egl_display == EGL_NO_DISPLAY) {
+    return gl_failure(info, "No EGL display");
+  }
+  if (!eglQueryString(egl_display, EGL_VERSION)) {
+    return gl_failure(info, "eglQueryString failed: 0x%x", eglGetError());
+  }
+  if (!epoxy_has_egl_extension(egl_display, "EGL_KHR_gl_texture_2D_image")) {
+    return gl_failure(info, "EGL_KHR_gl_texture_2D_image unavailable");
   }
 
   ScopedEglBinding binding(egl_display);
   if (!eglBindAPI(EGL_OPENGL_ES_API)) {
-    return FALSE;
+    return gl_failure(info, "eglBindAPI failed: 0x%x", eglGetError());
   }
   // The mpv context is surfaceless and shares only an EGLImage with Flutter.
   // Its configuration need not match a window surface or the raster context.
@@ -176,28 +193,23 @@ static gboolean init_gl(VideoOutput* self) {
   EGLConfig config = nullptr;
   EGLint count = 0;
   if (!eglChooseConfig(egl_display, attributes, &config, 1, &count) || !count) {
-    g_printerr("media_kit: VideoOutput: No suitable EGL configuration.\n");
-    return FALSE;
+    return gl_failure(info, "No suitable EGL configuration");
   }
 
   const EGLint context_attributes[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
   EGLContext context = eglCreateContext(egl_display, config, EGL_NO_CONTEXT,
                                         context_attributes);
   if (context == EGL_NO_CONTEXT) {
-    g_printerr("media_kit: VideoOutput: eglCreateContext failed: 0x%x\n",
-               eglGetError());
-    return FALSE;
+    return gl_failure(info, "eglCreateContext failed: 0x%x", eglGetError());
   }
   if (!eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, context)) {
-    g_printerr("media_kit: VideoOutput: eglMakeCurrent failed: 0x%x\n",
-               eglGetError());
+    EGLint error = eglGetError();
     eglDestroyContext(egl_display, context);
-    return FALSE;
+    return gl_failure(info, "eglMakeCurrent failed: 0x%x", error);
   }
   if (!epoxy_has_gl_extension("GL_OES_EGL_image")) {
-    g_printerr("media_kit: VideoOutput: GL_OES_EGL_image unavailable.\n");
     eglDestroyContext(egl_display, context);
-    return FALSE;
+    return gl_failure(info, "GL_OES_EGL_image unavailable");
   }
 
   mpv_opengl_init_params gl_init_params{
@@ -221,10 +233,9 @@ static gboolean init_gl(VideoOutput* self) {
   mpv_render_context* render_context = nullptr;
   int result = mpv_render_context_create(&render_context, self->handle, params);
   if (result < 0) {
-    g_printerr("media_kit: VideoOutput: OpenGL initialization failed: %s\n",
-               mpv_error_string(result));
     eglDestroyContext(egl_display, context);
-    return FALSE;
+    return gl_failure(info, "mpv OpenGL initialization failed: %s",
+                      mpv_error_string(result));
   }
 
   TextureGL* texture = texture_gl_new(self);
@@ -233,7 +244,12 @@ static gboolean init_gl(VideoOutput* self) {
     g_object_unref(texture);
     mpv_render_context_free(render_context);
     eglDestroyContext(egl_display, context);
-    return FALSE;
+    return gl_failure(info, "Flutter GL texture registration failed");
+  }
+  fl_value_set_string_take(info, "renderer", fl_value_new_string("OpenGL ES (EGL)"));
+  const auto* driver = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+  if (driver) {
+    fl_value_set_string_take(info, "driver", fl_value_new_string(driver));
   }
   self->egl_display = egl_display;
   self->egl_context = context;
@@ -256,7 +272,8 @@ static gboolean init_gl(VideoOutput* self) {
 VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
                               FlView* view,
                               gint64 handle,
-                              VideoOutputConfiguration configuration) {
+                              VideoOutputConfiguration configuration,
+                              FlValue* renderer_info) {
   VideoOutput* self = VIDEO_OUTPUT(g_object_new(video_output_get_type(), NULL));
   self->texture_registrar = texture_registrar;
   self->handle = (mpv_handle*)handle;
@@ -273,7 +290,8 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
   mpv_set_option_string(self->handle, "video-sync", "audio");
   // Causes frame drops with `pulse` audio output. (SlotSun/dart_simple_live#42)
   // mpv_set_option_string(self->handle, "video-timing-offset", "0");
-  if (self->configuration.enable_hardware_acceleration && init_gl(self)) {
+  if (self->configuration.enable_hardware_acceleration &&
+      init_gl(self, renderer_info)) {
     return self;
   }
 #ifdef MPV_RENDER_API_TYPE_SW
@@ -335,6 +353,8 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
     }
   }
 #endif
+  fl_value_set_string_take(renderer_info, "renderer", fl_value_new_string(
+      self->render_context ? "software" : "unavailable"));
   return self;
 }
 
