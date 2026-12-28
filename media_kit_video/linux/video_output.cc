@@ -21,9 +21,7 @@ struct _VideoOutput {
   EGLDisplay egl_display; /* EGL display for mpv rendering (shared with flutter). */
   EGLContext egl_context; /* Isolated EGL context (non-shared). */
   EGLSurface egl_surface; /* Place holder surface for activating egl context */
-  guint8* pixel_buffer;
   TextureSW* texture_sw;
-  GMutex mutex; /* Only used in S/W rendering. */
   mpv_handle* handle;
   mpv_render_context* render_context;
   gint64 width;
@@ -83,7 +81,6 @@ static void video_output_dispose(GObject* object) {
   if (self->texture_sw) {
     fl_texture_registrar_unregister_texture(self->texture_registrar,
                                             FL_TEXTURE(self->texture_sw));
-    g_free(self->pixel_buffer);
     g_object_unref(self->texture_sw);
     if (self->render_context != NULL) {
       mpv_render_context_free(self->render_context);
@@ -91,7 +88,6 @@ static void video_output_dispose(GObject* object) {
     }
   }
   
-  g_mutex_clear(&self->mutex);
   G_OBJECT_CLASS(video_output_parent_class)->dispose(object);
 }
 
@@ -105,7 +101,6 @@ static void video_output_init(VideoOutput* self) {
   self->egl_context = EGL_NO_CONTEXT;
   self->egl_surface = EGL_NO_SURFACE;
   self->texture_sw = NULL;
-  self->pixel_buffer = NULL;
   self->handle = NULL;
   self->render_context = NULL;
   self->width = 0;
@@ -115,7 +110,6 @@ static void video_output_init(VideoOutput* self) {
   self->texture_update_callback_context = NULL;
   self->texture_registrar = NULL;
   self->destroyed = FALSE;
-  g_mutex_init(&self->mutex);
 }
 
 VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
@@ -257,9 +251,9 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
   if (!hardware_acceleration_supported) {
     g_printerr("media_kit: VideoOutput: S/W rendering.\n");
     // H/W rendering failed. Fallback to S/W rendering.
-    self->pixel_buffer = g_new0(guint8, SW_RENDERING_PIXEL_BUFFER_SIZE);
     self->texture_gl = NULL;
-    self->texture_sw = texture_sw_new(self);
+    self->texture_sw = texture_sw_new();
+    video_output_set_size(self, configuration.width, configuration.height);
     if (fl_texture_registrar_register_texture(texture_registrar,
                                               FL_TEXTURE(self->texture_sw))) {
       mpv_render_param params[] = {
@@ -277,7 +271,6 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
                     if (self->destroyed) {
                       return FALSE;
                     }
-                    g_mutex_lock(&self->mutex);
                     gint64 width = video_output_get_width(self);
                     gint64 height = video_output_get_height(self);
                     if (width > 0 && height > 0) {
@@ -287,15 +280,25 @@ VideoOutput* video_output_new(FlTextureRegistrar* texture_registrar,
                           {MPV_RENDER_PARAM_SW_SIZE, size},
                           {MPV_RENDER_PARAM_SW_FORMAT, (void*)"rgb0"},
                           {MPV_RENDER_PARAM_SW_STRIDE, &pitch},
-                          {MPV_RENDER_PARAM_SW_POINTER, self->pixel_buffer},
+                          {MPV_RENDER_PARAM_SW_POINTER,
+                           texture_sw_get_write_buffer(self->texture_sw)},
                           {MPV_RENDER_PARAM_INVALID, (void*)0},
                       };
-                      mpv_render_context_render(self->render_context, params);
+                      if (mpv_render_context_render(self->render_context,
+                                                    params) < 0) {
+                        return FALSE;
+                      }
+                      if (texture_sw_publish_frame(self->texture_sw, width,
+                                                   height) &&
+                          self->texture_update_callback != NULL) {
+                        self->texture_update_callback(
+                            video_output_get_texture_id(self), width, height,
+                            self->texture_update_callback_context);
+                      }
                       fl_texture_registrar_mark_texture_frame_available(
                           self->texture_registrar,
                           FL_TEXTURE(self->texture_sw));
                     }
-                    g_mutex_unlock(&self->mutex);
                     return FALSE;
                   },
                   data);
@@ -362,10 +365,6 @@ EGLContext video_output_get_egl_context(VideoOutput* self) {
 
 EGLSurface video_output_get_egl_surface(VideoOutput* self) {
   return self->egl_surface;
-}
-
-guint8* video_output_get_pixel_buffer(VideoOutput* self) {
-  return self->pixel_buffer;
 }
 
 gint64 video_output_get_width(VideoOutput* self) {

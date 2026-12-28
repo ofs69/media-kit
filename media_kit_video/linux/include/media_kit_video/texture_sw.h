@@ -11,8 +11,6 @@
 
 #include <flutter_linux/flutter_linux.h>
 
-#include "video_output.h"
-
 #define TEXTURE_SW_TYPE (texture_sw_get_type())
 
 G_DECLARE_FINAL_TYPE(TextureSW,
@@ -24,7 +22,13 @@ G_DECLARE_FINAL_TYPE(TextureSW,
 #define TEXTURE_SW(obj) \
   (G_TYPE_CHECK_INSTANCE_CAST((obj), texture_sw_get_type(), TextureSW))
 
-TextureSW* texture_sw_new(VideoOutput* video_output);
+TextureSW* texture_sw_new();
+
+// Only the GTK render job writes here. Publish after mpv finishes rendering.
+guint8* texture_sw_get_write_buffer(TextureSW* self);
+
+// Hands off the completed frame and returns whether its dimensions changed.
+gboolean texture_sw_publish_frame(TextureSW* self, guint32 width, guint32 height);
 
 gboolean texture_sw_copy_pixels(FlPixelBufferTexture* texture,
                                 const guint8** buffer,
