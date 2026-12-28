@@ -11,35 +11,10 @@
 #include <epoxy/gl.h>
 #include <epoxy/egl.h>
 
-// EGLImage extension function pointers
-typedef EGLImageKHR (*PFNEGLCREATEIMAGEKHRPROC)(EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLint *attrib_list);
-typedef EGLBoolean (*PFNEGLDESTROYIMAGEKHRPROC)(EGLDisplay dpy, EGLImageKHR image);
-typedef void (*PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)(GLenum target, GLeglImageOES image);
-
-// Define the extension functions
-#ifndef eglCreateImageKHR
-static PFNEGLCREATEIMAGEKHRPROC eglCreateImageKHR = NULL;
-#endif
-#ifndef eglDestroyImageKHR
-static PFNEGLDESTROYIMAGEKHRPROC eglDestroyImageKHR = NULL;
-#endif
-#ifndef glEGLImageTargetTexture2DOES
-static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC glEGLImageTargetTexture2DOES = NULL;
-#endif
-
-static void init_egl_image_extensions() {
-  static gboolean initialized = FALSE;
-  if (!initialized) {
-    eglCreateImageKHR = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
-    eglDestroyImageKHR = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
-    glEGLImageTargetTexture2DOES = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
-    initialized = TRUE;
-  }
-}
-
 struct _TextureGL {
   FlTextureGL parent_instance;
-  guint32 name;              // Flutter's texture name
+  EGLContext flutter_context;  // Owns the imported texture name.
+  guint32 name;
   guint32 fbo;               // mpv's FBO
   guint32 mpv_texture;       // mpv's texture
   EGLImageKHR egl_image;     // EGLImage for sharing between contexts
@@ -60,54 +35,46 @@ static void texture_gl_init(TextureGL* self) {
   self->video_output = NULL;
 }
 
+// The platform thread disposing the player need not have a Flutter context.
+// Delete the import in its own share group, never in mpv's private context.
+// If Flutter already tore its context down, its textures are gone as well.
+static void delete_flutter_texture(TextureGL* self, EGLDisplay display) {
+  EGLint config_id = 0;
+  if (!eglQueryContext(display, self->flutter_context, EGL_CONFIG_ID,
+                       &config_id)) {
+    return;
+  }
+  const EGLint attributes[] = {EGL_CONFIG_ID, config_id, EGL_NONE};
+  EGLConfig config = nullptr;
+  EGLint count = 0;
+  if (!eglChooseConfig(display, attributes, &config, 1, &count) || !count) {
+    return;
+  }
+  const EGLint context_attributes[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+  EGLContext cleanup = eglCreateContext(display, config, self->flutter_context,
+                                        context_attributes);
+  if (cleanup != EGL_NO_CONTEXT) {
+    if (eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, cleanup)) {
+      glDeleteTextures(1, &self->name);
+      eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    }
+    eglDestroyContext(display, cleanup);
+  }
+}
+
 static void texture_gl_dispose(GObject* object) {
   TextureGL* self = TEXTURE_GL(object);
-  VideoOutput* video_output = self->video_output;
-  
-  // Save current context
-  EGLDisplay current_display = eglGetCurrentDisplay();
-  EGLContext current_context = eglGetCurrentContext();
-  EGLSurface current_draw = eglGetCurrentSurface(EGL_DRAW);
-  EGLSurface current_read = eglGetCurrentSurface(EGL_READ);
-  
-  // Clean up Flutter's texture (in Flutter's context)
-  if (self->name != 0) {
-    glDeleteTextures(1, &self->name);
-    self->name = 0;
-  }
-  
-  // Clean up EGLImage
-  if (self->egl_image != EGL_NO_IMAGE_KHR && video_output != NULL) {
-    EGLDisplay egl_display = video_output_get_egl_display(video_output);
-    eglDestroyImageKHR(egl_display, self->egl_image);
-    self->egl_image = EGL_NO_IMAGE_KHR;
-  }
-  
-  // Clean up mpv's OpenGL resources (in mpv's isolated context)
-  if (video_output != NULL) {
-    EGLDisplay egl_display = video_output_get_egl_display(video_output);
-    EGLContext egl_context = video_output_get_egl_context(video_output);
-    
-    if (egl_context != EGL_NO_CONTEXT) {
-      eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, egl_context);
-      
-      if (self->mpv_texture != 0) {
-        glDeleteTextures(1, &self->mpv_texture);
-        self->mpv_texture = 0;
-      }
-      if (self->fbo != 0) {
-        glDeleteFramebuffers(1, &self->fbo);
-        self->fbo = 0;
-      }
-      
-      // Restore previous context
-      eglMakeCurrent(current_display, current_draw, current_read, current_context);
+  if (self->video_output) {
+    EGLDisplay display = video_output_get_egl_display(self->video_output);
+    if (self->name) {
+      delete_flutter_texture(self, display);
     }
+    if (self->egl_image != EGL_NO_IMAGE_KHR) {
+      eglDestroyImageKHR(display, self->egl_image);
+    }
+    // VideoOutput destroys the isolated context and its FBO and texture.
+    self->video_output = nullptr;
   }
-  
-  self->current_width = 1;
-  self->current_height = 1;
-  self->video_output = NULL;
   G_OBJECT_CLASS(texture_gl_parent_class)->dispose(object);
 }
 
@@ -117,7 +84,6 @@ static void texture_gl_class_init(TextureGLClass* klass) {
 }
 
 TextureGL* texture_gl_new(VideoOutput* video_output) {
-  init_egl_image_extensions();
   TextureGL* self = TEXTURE_GL(g_object_new(texture_gl_get_type(), NULL));
   self->video_output = video_output;
   return self;
@@ -131,12 +97,19 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
                                      GError** error) {
   TextureGL* self = TEXTURE_GL(texture);
   VideoOutput* video_output = self->video_output;
+  if (eglGetCurrentDisplay() != video_output_get_egl_display(video_output) ||
+      eglGetCurrentContext() == EGL_NO_CONTEXT) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                        "Flutter and mpv require the same EGL display");
+    return FALSE;
+  }
+  self->flutter_context = eglGetCurrentContext();
   
   gint32 required_width = (guint32)video_output_get_width(video_output);
   gint32 required_height = (guint32)video_output_get_height(video_output);
   
   if (required_width > 0 && required_height > 0) {
-    gboolean first_frame = self->name == 0 || self->fbo == 0 || self->mpv_texture == 0;
+    gboolean first_frame = self->egl_image == EGL_NO_IMAGE_KHR;
     gboolean resize = self->current_width != required_width ||
                       self->current_height != required_height;
     
@@ -151,10 +124,15 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
       EGLContext egl_context = video_output_get_egl_context(video_output);
       
       // Switch to mpv's isolated context to create/resize mpv's texture and FBO
-      eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, egl_context);
+      if (!eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                          egl_context)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                    "Cannot bind mpv EGL context: 0x%x", eglGetError());
+        return FALSE;
+      }
       
       // Free previous resources in mpv's context
-      if (!first_frame) {
+      if (self->mpv_texture != 0) {
         glDeleteTextures(1, &self->mpv_texture);
         glDeleteFramebuffers(1, &self->fbo);
         if (self->egl_image != EGL_NO_IMAGE_KHR) {
@@ -195,10 +173,20 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
       glFlush();
       
       // Switch back to Flutter's context to create/update Flutter's texture
-      eglMakeCurrent(flutter_display, flutter_draw, flutter_read, flutter_context);
+      if (!eglMakeCurrent(flutter_display, flutter_draw, flutter_read,
+                          flutter_context)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                    "Cannot restore Flutter EGL context: 0x%x", eglGetError());
+        return FALSE;
+      }
+      if (self->egl_image == EGL_NO_IMAGE_KHR) {
+        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                            "Cannot create EGL image for mpv texture");
+        return FALSE;
+      }
       
       // Free previous Flutter texture
-      if (!first_frame && self->name != 0) {
+      if (self->name != 0) {
         glDeleteTextures(1, &self->name);
       }
       
@@ -232,7 +220,12 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
     mpv_render_context* render_context = video_output_get_render_context(video_output);
     
     // Switch to mpv's isolated context for rendering
-    eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE, egl_context);
+    if (!eglMakeCurrent(egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
+                        egl_context)) {
+      g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                  "Cannot bind mpv EGL context: 0x%x", eglGetError());
+      return FALSE;
+    }
     
     // Bind mpv's FBO
     glBindFramebuffer(GL_FRAMEBUFFER, self->fbo);
@@ -252,11 +245,16 @@ gboolean texture_gl_populate_texture(FlTextureGL* texture,
     // Unbind FBO
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     
-    // Flush to ensure rendering is complete
+    // Submit rendering before switching back to Flutter.
     glFlush();
     
     // Restore Flutter's context
-    eglMakeCurrent(flutter_display, flutter_draw, flutter_read, flutter_context);
+    if (!eglMakeCurrent(flutter_display, flutter_draw, flutter_read,
+                        flutter_context)) {
+      g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                  "Cannot restore Flutter EGL context: 0x%x", eglGetError());
+      return FALSE;
+    }
   }
   
   *target = GL_TEXTURE_2D;
